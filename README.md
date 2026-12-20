@@ -65,9 +65,9 @@ Signing happens locally, but signing in still talks to Apple and needs anisette 
 
 Because of that, the remote fallback is **off by default**, and to use it on macOS 27 you turn it on in the sign-in sheet or in *Settings → Anisette*
 
-Signr talks to the server the same way AltServer 1.8.2 does:
+Signr talks to the server the same way AltServer does:
 
-- It sends Apple the server's own Mac identity and user agent unchanged
+- It sends Apple the server's own Mac model, OS version and user agent, with the OS spelled `Mac OS X` since Apple's sign-in servers answer HTTP 503 to `macOS` (AltServer 1.8.5 does the same)
 - It keeps one device identity per server and only provisions a new one when the server's identity changes
 - It answers Apple's resync requests
 - It refuses servers that report an Android or Windows identity before anything is sent to Apple
@@ -80,7 +80,7 @@ The *Server* picker in *Settings → Anisette* chooses which anisette-v3 server 
 - **ani.iloader.app**: iloader's Mac server
 - **Custom**: any anisette-v3 server URL you enter
 
-Some Apple IDs get -23782 ("A Mac with macOS version 10.13 or later is required") because the public Mac servers present an older Mac, and those accounts can't sign in through a remote server, so use a Mac on macOS 26 or earlier or a different Apple ID
+Some Apple IDs get -23782 ("A Mac with macOS version 10.13 or later is required") because most public Mac servers present a macOS 10.12 Mac (mac-ani.jkcoxson.com presents macOS 27 since December 2026), and those accounts can't sign in through a remote server, so use a Mac on macOS 26 or earlier or a different Apple ID
 
 If you do turn it on:
 

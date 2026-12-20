@@ -274,27 +274,34 @@ impl AnisetteData {
             .ok_or(Error::DeveloperSessionRequestFailed)
     }
 
+    /// The client-info Apple gets, the identity checks keep using the provider's own string
+    fn apple_client_info(&self) -> Result<String, Error> {
+        let client_info = match self.source {
+            AnisetteSource::Native => rewrite_client_info(self.client_info()?),
+            AnisetteSource::RemoteV3 => self.client_info()?.to_string(),
+        };
+        Ok(mac_os_x_spelling(&client_info))
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.base_headers.get(name).map(String::as_str)
     }
 
-    /// Native keeps the exact headers Signr has always sent, the remote tier mirrors AltSign
-    /// with the server's client-info and user agent verbatim and Xcode 27's version
+    /// Native keeps the headers Signr has always sent, the remote tier mirrors AltSign with the
+    /// server's user agent verbatim and Xcode 27's version
     pub fn gsa_headers(&self) -> Result<HeaderMap, Error> {
+        let client_info = self.apple_client_info()?;
         match self.source {
-            AnisetteSource::Native => {
-                let client_info = rewrite_client_info(self.client_info()?).to_lowercase();
-                header_map([
-                    ("Content-Type", "text/x-xml-plist"),
-                    ("Accept", "*/*"),
-                    ("User-Agent", NATIVE_USER_AGENT),
-                    ("X-MMe-Client-Info", client_info.as_str()),
-                ])
-            }
+            AnisetteSource::Native => header_map([
+                ("Content-Type", "text/x-xml-plist"),
+                ("Accept", "*/*"),
+                ("User-Agent", NATIVE_USER_AGENT),
+                ("X-MMe-Client-Info", client_info.as_str()),
+            ]),
             AnisetteSource::RemoteV3 => header_map([
                 ("Content-Type", "text/x-xml-plist"),
                 ("Accept", "text/x-xml-plist"),
-                ("X-MMe-Client-Info", self.client_info()?),
+                ("X-MMe-Client-Info", client_info.as_str()),
                 ("User-Agent", self.user_agent.as_str()),
                 ("X-Xcode-Version", XCODE_VERSION),
                 ("X-Apple-App-Info", APP_INFO),
@@ -336,31 +343,22 @@ impl AnisetteData {
         cpd
     }
 
-    fn anisette_pairs(&self) -> Result<Vec<(&str, &str)>, Error> {
-        let client_info = match self.source {
-            AnisetteSource::Native => None,
-            AnisetteSource::RemoteV3 => Some(self.client_info()?),
-        };
-        Ok(self
-            .base_headers
+    fn anisette_pairs(&self) -> Vec<(&str, &str)> {
+        self.base_headers
             .iter()
             .filter(|(k, _)| k.as_str() != "X-Mme-Client-Info")
             .map(|(k, v)| (k.as_str(), v.as_str()))
-            .chain(client_info.map(|c| ("X-Mme-Client-Info", c)))
-            .collect())
+            .collect()
     }
 
     /// gsa.apple.com/auth calls (trusted device push, SMS, GsService2/validate)
     pub fn two_factor_headers(&self, sms: bool) -> Result<HeaderMap, Error> {
         let content_type = if sms { "application/json" } else { "text/x-xml-plist" };
-        let mut pairs = self.anisette_pairs()?;
-        let native_client_info;
+        let client_info = self.apple_client_info()?;
+        let mut pairs = self.anisette_pairs();
+        pairs.push(("X-Mme-Client-Info", client_info.as_str()));
         let (xcode_version, user_agent) = match self.source {
-            AnisetteSource::Native => {
-                native_client_info = rewrite_client_info(self.client_info()?);
-                pairs.push(("X-Mme-Client-Info", native_client_info.as_str()));
-                (DEVELOPER_XCODE_VERSION, "Xcode")
-            }
+            AnisetteSource::Native => (DEVELOPER_XCODE_VERSION, "Xcode"),
             AnisetteSource::RemoteV3 => {
                 pairs.push(("Connection", "close"));
                 (XCODE_VERSION, self.user_agent.as_str())
@@ -380,12 +378,10 @@ impl AnisetteData {
 
     /// Developer services keep User-Agent Xcode and Xcode 11.2, as AltSign does
     pub fn developer_headers(&self) -> Result<HeaderMap, Error> {
-        let mut pairs = self.anisette_pairs()?;
-        let native_client_info;
-        if self.source == AnisetteSource::Native {
-            native_client_info = rewrite_client_info(self.client_info()?);
-            pairs.push(("X-Mme-Client-Info", native_client_info.as_str()));
-        } else {
+        let client_info = self.apple_client_info()?;
+        let mut pairs = self.anisette_pairs();
+        pairs.push(("X-Mme-Client-Info", client_info.as_str()));
+        if self.source == AnisetteSource::RemoteV3 {
             pairs.push(("X-Apple-I-Locale", "en_US"));
         }
         pairs.extend([
@@ -447,6 +443,12 @@ fn rewrite_client_info(value: &str) -> String {
     }
 }
 
+/// Since Nov 2026 Apple's GSA edge answers HTTP 503 to a `<macOS;...>` client-info and 403 to
+/// any other spelling but `Mac OS X;`, which AltServer 1.8.5 switched to for every version
+fn mac_os_x_spelling(client_info: &str) -> String {
+    client_info.replacen("<macOS;", "<Mac OS X;", 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +458,10 @@ mod tests {
     const MAC_INFO: &str =
         "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
     const MAC_UA: &str = "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
+    const NATIVE_APPLE_INFO: &str =
+        "<iMac21,1> <Mac OS X;27.0;26A428> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    const JK_INFO: &str =
+        "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 
     fn native_with(client_info: &str) -> AnisetteData {
         let mut base = HashMap::new();
@@ -533,15 +539,22 @@ mod tests {
     }
 
     #[test]
-    fn native_gsa_headers_are_unchanged() {
+    fn mac_os_x_spelling_only_touches_the_os_token() {
+        assert_eq!(
+            mac_os_x_spelling("<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"),
+            "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        );
+        assert_eq!(mac_os_x_spelling(MAC_INFO), MAC_INFO);
+        assert_eq!(mac_os_x_spelling(&mac_os_x_spelling(JK_INFO)), mac_os_x_spelling(JK_INFO));
+    }
+
+    #[test]
+    fn native_gsa_headers_spell_the_os_as_mac_os_x() {
         let headers = native_with(NATIVE_INFO).gsa_headers().unwrap();
         assert_eq!(headers.len(), 4);
         assert_eq!(get(&headers, "Accept"), "*/*");
         assert_eq!(get(&headers, "User-Agent"), NATIVE_USER_AGENT);
-        assert_eq!(
-            get(&headers, "X-MMe-Client-Info"),
-            "<imac21,1> <macos;27.0;26a428> <com.apple.authkit/1 (com.apple.akd/1.0)>"
-        );
+        assert_eq!(get(&headers, "X-MMe-Client-Info"), NATIVE_APPLE_INFO);
     }
 
     #[test]
@@ -560,10 +573,7 @@ mod tests {
             assert_eq!(get(&headers, "X-Xcode-Version"), "11.2 (11B41)");
             assert_eq!(get(&headers, "X-Apple-App-Info"), APP_INFO);
             assert_eq!(get(&headers, "X-Apple-I-SRL-NO"), "C02SERIAL");
-            assert_eq!(
-                get(&headers, "X-Mme-Client-Info"),
-                "<iMac21,1> <macOS;27.0;26A428> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-            );
+            assert_eq!(get(&headers, "X-Mme-Client-Info"), NATIVE_APPLE_INFO);
             assert!(headers.get("Connection").is_none());
         }
         assert_eq!(get(&data.two_factor_headers(false).unwrap(), "User-Agent"), "Xcode");
@@ -628,6 +638,22 @@ mod tests {
         assert_eq!(get(&headers, "X-Apple-I-Locale"), "en_US");
         assert!(headers.get("X-Apple-I-SRL-NO").is_none());
         assert!(headers.get("User-Agent").is_none());
+    }
+
+    #[test]
+    fn remote_macos_identity_reaches_apple_as_mac_os_x() {
+        let mut data = remote();
+        data.base_headers.insert("X-Mme-Client-Info".into(), JK_INFO.into());
+        let expected = "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        for headers in [
+            data.gsa_headers().unwrap(),
+            data.two_factor_headers(false).unwrap(),
+            data.developer_headers().unwrap(),
+        ] {
+            assert_eq!(get(&headers, "X-Mme-Client-Info"), expected);
+        }
+        assert_eq!(data.base_headers["X-Mme-Client-Info"], JK_INFO);
+        assert_eq!(get(&data.gsa_headers().unwrap(), "User-Agent"), MAC_UA);
     }
 
     #[test]

@@ -16,6 +16,8 @@ use crate::auth::{
 /// The first login plus two after 2FA, more than that means Apple keeps sending us around
 const MAX_LOGIN_ATTEMPTS: u32 = 3;
 
+const INIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[macro_export]
 macro_rules! plist_get_string {
     ($base:expr, $( $path:literal )+, $final_key:literal) => {{
@@ -178,7 +180,15 @@ impl Account {
                     username: username_for_spd.clone(),
                 },
             };
-            let res = self.gsa_post(anisette.gsa_headers()?, &init_packet).await?;
+            // Apple's edge drops the odd init with a 503 that a second try gets past, and init
+            // carries no password
+            let res = match self.gsa_post(anisette.gsa_headers()?, &init_packet).await {
+                Err(Error::GsaHttp { status: 503, .. }) => {
+                    tokio::time::sleep(INIT_RETRY_DELAY).await;
+                    self.gsa_post(anisette.gsa_headers()?, &init_packet).await?
+                }
+                res => res?,
+            };
             if gsa_hsc(&res) != Some(434) || anisette.source != AnisetteSource::RemoteV3 {
                 break res;
             }
@@ -414,6 +424,9 @@ mod srp_protocol_probe {
             .expect("set SIGNR_PROBE_APPLE_ID to the Apple ID to probe");
         let username = username.to_lowercase();
 
+        crate::auth::anisette_data::set_anisette_settings(
+            crate::auth::anisette_data::AnisetteSettings { allow_fallback: true, server_url: None },
+        );
         let anisette = AnisetteData::new().await.expect("no anisette tier succeeded");
         println!("anisette source: {:?}", anisette.source);
 
